@@ -10,6 +10,7 @@ mod linked_paths;
 mod params;
 mod roots;
 mod table;
+mod table_nesting;
 
 fn session() -> Session {
     let mut s = Session::new();
@@ -1468,6 +1469,37 @@ fn object_style_effects_reach_grouped_and_anchored_items() {
     assert_eq!(back.doc().unwrap().doc.styles.object_style("Photo").unwrap().effects.as_ref().unwrap().drop_shadow.opacity, 1.0);
 }
 
+/// `png` (a PNG file's bytes) made larger than the auto-embed limit for small bitmaps (48 KiB) by
+/// a private ancillary chunk of noise before `IEND`, which decoders skip: placed or relinked from
+/// disk, it links instead of being kept in the document. Its pixels stay as they were, so two
+/// files of one length stay of one length.
+pub(crate) fn past_auto_embed(png: &[u8]) -> Vec<u8> {
+    const PAD: u32 = 64 * 1024;
+    let iend = png.len().checked_sub(12).filter(|&at| png.starts_with(b"\x89PNG\r\n\x1a\n") && &png[at + 4..at + 8] == b"IEND");
+    let at = iend.expect("a PNG ending in IEND");
+    let crc32 = |bytes: &[u8]| {
+        let mut c = !0u32;
+        for &b in bytes {
+            c ^= u32::from(b);
+            for _ in 0..8 {
+                c = if c & 1 == 1 { 0xEDB8_8320 ^ (c >> 1) } else { c >> 1 };
+            }
+        }
+        !c
+    };
+    // Ancillary, private, safe to copy; xorshift bytes, which don't compress.
+    let mut body = b"dcPd".to_vec();
+    let mut x = 0x9E37_79B9_7F4A_7C15u64;
+    body.extend((0..PAD).map(|_| {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        x.to_le_bytes()[0]
+    }));
+    let crc = crc32(&body);
+    [&png[..at], &PAD.to_be_bytes()[..], &body[..], &crc.to_be_bytes()[..], &png[at..]].concat()
+}
+
 /// Unicode text per page, through hayro's interpreter (ToUnicode / ActualText).
 pub(crate) fn pdf_text(bytes: &[u8]) -> Vec<String> {
     use hayro_interpret::font::Glyph;
@@ -1532,6 +1564,33 @@ fn export_pdf_of_the_sample() {
     std::fs::remove_dir_all(&dir).ok();
     assert!(s.execute("file.exportPdf", &json!({"pages": "9"})).is_err());
     assert!(s.execute("file.exportPdf", &json!({"standard": "bogus"})).is_err());
+}
+
+/// A value the object (or the new-shape default) already has records no undo step.
+#[test]
+fn unchanged_object_values_add_no_undo_step() {
+    let mut s = session();
+    let id = s.execute("frame.create", &json!({"rect": [36, 36, 300, 200]})).unwrap()["id"].as_u64().unwrap();
+    let steps = |s: &Session| s.doc().unwrap().history.undo.len();
+    for ids in [json!([id]), json!([])] {
+        s.execute("selection.set", &json!({"ids": ids})).unwrap();
+        let before = steps(&s);
+        for (k, (cmd, params)) in [("object.fill", json!({"swatch": "[Black]"})), ("object.defaultFillStroke", json!({}))].iter().enumerate() {
+            s.execute(cmd, params).unwrap();
+            assert_eq!(steps(&s), before + k + 1, "{cmd} {ids}");
+            let doc = s.doc().unwrap().doc.clone();
+            s.execute(cmd, params).unwrap();
+            assert_eq!(steps(&s), before + k + 1, "{cmd} {ids} again");
+            assert!(std::sync::Arc::ptr_eq(&doc, &s.doc().unwrap().doc), "{cmd} {ids}");
+        }
+    }
+    // Hiding a hidden object changes nothing either, but still deselects it.
+    s.execute("object.hide", &json!({"ids": [id]})).unwrap();
+    s.execute("selection.set", &json!({"ids": [id]})).unwrap();
+    let before = steps(&s);
+    s.execute("object.hide", &json!({"ids": [id]})).unwrap();
+    assert_eq!(steps(&s), before);
+    assert!(s.doc().unwrap().selection.items.is_empty());
 }
 
 #[test]
@@ -3837,4 +3896,56 @@ fn transform_resize_on_autosize_frame_defers_pasteboard_shrink() {
     // Undo restores the pre-command expanded pasteboard.
     s.execute("edit.undo", &json!({})).unwrap();
     assert_eq!(s.layout().slots[0].pasteboard, grown_pb);
+}
+
+/// The canvas layout is computed once per document and pasteboard state, and every way the state
+/// changes gives the layout a fresh computation would: a command, undo and redo, a document
+/// changed in place, new pasteboard extents, and parent spreads beside document spreads.
+#[test]
+fn canvas_layout_follows_every_change_of_its_inputs() {
+    use designcraft_tools::CanvasLayout;
+    fn agrees(s: &Session, step: &str) {
+        let st = s.doc().unwrap();
+        for parents in [false, true] {
+            let fresh = CanvasLayout::with_extents(&st.doc, parents, Some(&st.pasteboard_bounds));
+            assert_eq!(*st.canvas_layout_for(parents), fresh, "{step}, parents {parents}");
+        }
+    }
+    let mut s = Session::new();
+    s.execute("file.new", &json!({})).unwrap();
+    agrees(&s, "new document");
+    let first = s.doc().unwrap().canvas_layout();
+    assert!(Arc::ptr_eq(&first, &s.doc().unwrap().canvas_layout()), "an unchanged state reuses its layout");
+
+    s.execute("layout.pageSize", &json!({"pages": [1], "width": 900, "height": 300})).unwrap();
+    agrees(&s, "page size command");
+    assert_ne!(*s.doc().unwrap().canvas_layout(), *first, "the command changed the layout");
+    s.execute("edit.undo", &json!({})).unwrap();
+    agrees(&s, "undo");
+    s.execute("edit.redo", &json!({})).unwrap();
+    agrees(&s, "redo");
+
+    // A document nothing else holds, changed through `Arc::make_mut` after its layout was cached.
+    let st = s.doc_mut().unwrap();
+    st.doc = Arc::new((*st.doc).clone());
+    let before = st.canvas_layout();
+    assert_eq!(Arc::strong_count(&st.doc), 1, "the document is changed in place");
+    let pb = &mut Arc::make_mut(&mut st.doc).settings.pasteboard;
+    pb.1 += 500.0;
+    agrees(&s, "document changed in place");
+    assert_ne!(*s.doc().unwrap().canvas_layout(), *before);
+
+    let st = s.doc_mut().unwrap();
+    let id = st.doc.spreads[0].id;
+    let base = st.doc.spreads[0].bounds();
+    let before = st.canvas_layout();
+    let mut grown = (*st.pasteboard_bounds).clone();
+    grown.insert(id, base.union(base + designcraft_geom::Vec2::new(0.0, base.height() * 3.0)));
+    st.pasteboard_bounds = Arc::new(grown);
+    agrees(&s, "pasteboards grown");
+    assert_ne!(*s.doc().unwrap().canvas_layout(), *before);
+
+    let st = s.doc_mut().unwrap();
+    st.editing_parents = true;
+    assert_eq!(*st.canvas_layout(), *st.canvas_layout_for(true), "editing parents lays out the parents");
 }
